@@ -1,0 +1,251 @@
+diff --git a/README.md b/README.md
+index 7fbe454..869345d 100644
+--- a/README.md
++++ b/README.md
+@@ -88,6 +88,7 @@ and may also receive information from ubus
+ | dhcpv6_pd		|bool	| 1	| DHCPv6 stateful addressing hands out IA_PD - Internet Address - Prefix Delegation (PD) |
+ | dhcpv6_pd_preferred   |bool | 0 | Set the DHCPv6-PD Preferred (P) flag in outgoing ICMPv6 RA message PIOs (RFC9762); requires `dhcpv6` and `dhcpv6_pd`. |
+ | dhcpv6_pd_min_len	|integer| 62	| Minimum prefix length to delegate with IA_PD (adjusted, if necessary, to be longer than the interface prefix length).  Range [1,64] |
++| dhcpv6_pd_honor_hint	|bool	| 1	| Try to honor the IA_PD prefix hint sent by a requesting router when it selects a free subprefix inside one of this interface's prefix pools |
+ | dhcpv6_relay_servers |list| - | IPv6 addresses of DHCPv6 servers to relay the DHCPv6 Messages to |
+ | router		|list	|`<local address>`| IPv4 addresses of routers on a given subnet (provided via DHCPv4, should be in order of preference) |
+ | dns			|list	|`<local address>`| DNS servers to announce, accepts IPv4 and IPv6 |
+diff --git a/src/config.c b/src/config.c
+index bd622f0..5002c99 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -105,6 +105,7 @@ enum {
+ 	IFACE_ATTR_DHCPV6_PD_PREFERRED,
+ 	IFACE_ATTR_DHCPV6_PD,
+ 	IFACE_ATTR_DHCPV6_PD_MIN_LEN,
++	IFACE_ATTR_DHCPV6_PD_HONOR_HINT,
+ 	IFACE_ATTR_DHCPV6_NA,
+ 	IFACE_ATTR_DHCPV6_HOSTID_LEN,
+ 	IFACE_ATTR_RA_DEFAULT,
+@@ -160,6 +161,7 @@ static const struct blobmsg_policy iface_attrs[IFACE_ATTR_MAX] = {
+ 	[IFACE_ATTR_DHCPV6_PD_PREFERRED] = { .name = "dhcpv6_pd_preferred", .type = BLOBMSG_TYPE_BOOL },
+ 	[IFACE_ATTR_DHCPV6_PD] = { .name = "dhcpv6_pd", .type = BLOBMSG_TYPE_BOOL },
+ 	[IFACE_ATTR_DHCPV6_PD_MIN_LEN] = { .name = "dhcpv6_pd_min_len", .type = BLOBMSG_TYPE_INT32 },
++	[IFACE_ATTR_DHCPV6_PD_HONOR_HINT] = { .name = "dhcpv6_pd_honor_hint", .type = BLOBMSG_TYPE_BOOL },
+ 	[IFACE_ATTR_DHCPV6_NA] = { .name = "dhcpv6_na", .type = BLOBMSG_TYPE_BOOL },
+ 	[IFACE_ATTR_DHCPV6_HOSTID_LEN] = { .name = "dhcpv6_hostidlength", .type = BLOBMSG_TYPE_INT32 },
+ 	[IFACE_ATTR_RA_DEFAULT] = { .name = "ra_default", .type = BLOBMSG_TYPE_INT32 },
+@@ -316,6 +318,7 @@ static void set_interface_defaults(struct interface *iface)
+ 	iface->dhcpv6_pd = true;
+ 	iface->dhcpv6_pd_preferred = false;
+ 	iface->dhcpv6_pd_min_len = PD_MIN_LEN_DEFAULT;
++	iface->dhcpv6_pd_honor_hint = true;
+ 	iface->dhcpv6_na = true;
+ 	iface->dhcpv6_hostid_len = HOSTID_LEN_DEFAULT;
+ 	iface->dns_service = true;
+@@ -1519,6 +1522,9 @@ int config_parse_interface(void *data, size_t len, const char *name, bool overwr
+ 		iface->dhcpv6_pd_min_len = pd_min_len;
+ 	}
+ 
++	if ((c = tb[IFACE_ATTR_DHCPV6_PD_HONOR_HINT]))
++		iface->dhcpv6_pd_honor_hint = blobmsg_get_bool(c);
++
+ 	if ((c = tb[IFACE_ATTR_DHCPV6_NA]))
+ 		iface->dhcpv6_na = blobmsg_get_bool(c);
+ 
+diff --git a/src/dhcpv6-ia.c b/src/dhcpv6-ia.c
+index 92526a9..b9a0430 100644
+--- a/src/dhcpv6-ia.c
++++ b/src/dhcpv6-ia.c
+@@ -370,6 +370,110 @@ static void set_border_assignment_size(struct interface *iface, struct dhcpv6_le
+ 		b->assigned_subnet_id = 0;
+ }
+ 
++static bool prefix_matches_bits(const struct in6_addr *a, const struct in6_addr *b, uint8_t bits)
++{
++	uint8_t bytes = bits / 8;
++	uint8_t rem = bits % 8;
++
++	if (bytes > 0 && memcmp(a->s6_addr, b->s6_addr, bytes))
++		return false;
++	if (rem) {
++		uint8_t mask = (uint8_t)(0xFFu << (8 - rem));
++
++		if ((a->s6_addr[bytes] & mask) != (b->s6_addr[bytes] & mask))
++			return false;
++	}
++	return true;
++}
++
++/*
++ * Try to honor the IA_PD prefix hint sent by the client.
++ *
++ * A hint can only select a subnet inside one of the interface's own prefix
++ * pools. The requested prefix must be a valid, canonical subprefix of that
++ * pool, must not collide with an existing IA_PD assignment, and must not
++ * point at the prefix reserved for the router itself.
++ */
++static bool assign_pd_hint(struct interface *iface, struct dhcpv6_lease *assign)
++{
++	struct dhcpv6_lease *border, *c;
++
++	if (!iface->dhcpv6_pd_honor_hint || !assign->has_hint ||
++	    assign->length <= 0 || assign->length > 64 ||
++	    list_empty(&iface->ia_assignments))
++		return false;
++
++	border = list_last_entry(&iface->ia_assignments, struct dhcpv6_lease, head);
++
++	/* Bits after /64 cannot be represented in the IA_PD prefix option. */
++	if (assign->hint_prefix.s6_addr32[2] || assign->hint_prefix.s6_addr32[3])
++		return false;
++
++	for (size_t i = 0; i < iface->addr6_len; i++) {
++		const struct odhcpd_ipaddr *pool = &iface->addr6[i];
++		uint8_t pool_len = pool->prefix_len;
++		uint8_t free_bits, host_bits;
++		uint32_t free_mask, host_mask;
++		uint64_t id, asize, min_id, border_id;
++		bool busy = false;
++
++		if (pool_len < 32 || pool_len >= assign->length ||
++		    !prefix_matches_bits(&pool->addr.in6, &assign->hint_prefix, pool_len))
++			continue;
++
++		free_bits = 64 - pool_len;
++		free_mask = (free_bits >= 32) ? 0xFFFFFFFFu : ((1u << free_bits) - 1);
++		host_bits = 64 - assign->length;
++		host_mask = (host_bits >= 32) ? 0xFFFFFFFFu :
++			(host_bits ? ((1u << host_bits) - 1) : 0);
++
++		id = (uint64_t)(ntohl(assign->hint_prefix.s6_addr32[1]) &
++				free_mask & ~host_mask);
++		min_id = (assign->length >= 64) ? 1ULL :
++			(1ULL << (64 - assign->length));
++		asize = min_id - 1;
++		border_id = border->assigned_subnet_id;
++
++		if (id < min_id || id + asize >= border_id)
++			continue;
++
++		list_for_each_entry(c, &iface->ia_assignments, head) {
++			uint64_t c_id, c_asize;
++
++			if (c == border || c == assign || !(c->flags & OAF_DHCPV6_PD))
++				continue;
++
++			c_id = c->assigned_subnet_id;
++			c_asize = (c->length >= 64 || c->length == 0) ? 0 :
++				(1ULL << (64 - c->length)) - 1;
++			if (!(id + asize < c_id || c_id + c_asize < id)) {
++				busy = true;
++				break;
++			}
++		}
++		if (busy)
++			continue;
++
++		assign->assigned_subnet_id = (uint32_t)id;
++
++		/* Keep the assignment list ordered, with the border last. */
++		list_for_each_entry(c, &iface->ia_assignments, head) {
++			if (c == border)
++				break;
++			if ((c->flags & OAF_DHCPV6_PD) &&
++			    c->assigned_subnet_id > assign->assigned_subnet_id)
++				break;
++		}
++		list_add_tail(&assign->head, &c->head);
++
++		info("honoring PD hint on %s: prefix %u bits, subnet id 0x%x",
++		     iface->name, assign->length, assign->assigned_subnet_id);
++		return true;
++	}
++
++	return false;
++}
++
+ static bool assign_pd(struct interface *iface, struct dhcpv6_lease *assign)
+ {
+ 	struct dhcpv6_lease *c;
+@@ -377,6 +481,9 @@ static bool assign_pd(struct interface *iface, struct dhcpv6_lease *assign)
+ 	if (iface->addr6_len < 1)
+ 		return false;
+ 
++	if (assign_pd_hint(iface, assign))
++		return true;
++
+ 	/* Try honoring the hint first.
+ 	 *
+ 	 * Subnet-id slots per delegated prefix = 2^(64 - length); the literal
+@@ -1495,7 +1602,8 @@ ssize_t dhcpv6_ia_handle_IAs(uint8_t *buf, size_t buflen, struct interface *ifac
+ 		struct dhcpv6_ia_hdr *ia = (struct dhcpv6_ia_hdr*)&odata[-DHCPV6_OPT_HDR_SIZE];
+ 		size_t ia_response_len = 0;
+ 		uint8_t reqlen = (is_pd) ? 62 : 128;
+-		uint32_t reqhint = 0;
++		struct in6_addr reqprefix = IN6ADDR_ANY_INIT;
++		bool has_reqprefix = false;
+ 		struct lease_cfg *lease_cfg;
+ 
+ 		lease_cfg = config_find_lease_cfg_by_duid_and_iaid(iface, duid, duid_len,
+@@ -1519,9 +1627,8 @@ ssize_t dhcpv6_ia_handle_IAs(uint8_t *buf, size_t buflen, struct interface *ifac
+ 				struct dhcpv6_ia_prefix *p = (struct dhcpv6_ia_prefix*)&sdata[-DHCPV6_OPT_HDR_SIZE];
+ 				if (p->prefix_len) {
+ 					reqlen = p->prefix_len;
+-					reqhint = ntohl(p->addr.s6_addr32[1]);
+-					if (reqlen > 32 && reqlen <= 64)
+-						reqhint &= (1U << (64 - reqlen)) - 1;
++					reqprefix = p->addr;
++					has_reqprefix = true;
+ 				}
+ 			}
+ 
+@@ -1668,6 +1775,11 @@ ssize_t dhcpv6_ia_handle_IAs(uint8_t *buf, size_t buflen, struct interface *ifac
+ 		}
+ 
+ proceed:
++		if (a && is_pd && has_reqprefix) {
++			a->has_hint = true;
++			a->hint_prefix = reqprefix;
++		}
++
+ 		/* Generic message handling */
+ 		uint16_t status = DHCPV6_STATUS_OK;
+ 		bool assigned = false;
+@@ -1698,10 +1810,15 @@ proceed:
+ 						a->valid_until = now;
+ 						a->preferred_until = now;
+ 
+-						if (is_na)
++						if (is_na) {
+ 							a->assigned_host_id = lease_cfg ? lease_cfg->hostid : expired_id;
+-						else
+-							a->assigned_subnet_id = reqhint ? reqhint : expired_id;
++						} else {
++							a->assigned_subnet_id = (uint32_t)expired_id;
++							if (has_reqprefix) {
++								a->has_hint = true;
++								a->hint_prefix = reqprefix;
++							}
++						}
+ 
+ 						if (first_key_valid)
+ 							memcpy(a->key, first_key, sizeof(a->key));
+diff --git a/src/odhcpd.h b/src/odhcpd.h
+index fd19fda..9ad365d 100644
+--- a/src/odhcpd.h
++++ b/src/odhcpd.h
+@@ -310,6 +310,10 @@ struct dhcpv6_lease {
+ 	};
+ 	uint8_t length; // length == 128 -> IA_NA, length <= 64 -> IA_PD
+ 
++	/* IA_PD prefix hint sent by the client (prefix value and length). */
++	struct in6_addr hint_prefix;
++	bool has_hint;
++
+ 	/* The addresses/prefixes (of the above length) last sent to the client */
+ 	struct dhcpv6_lease_addr *addrs;
+ 	size_t addrs_cnt;
+@@ -530,6 +534,7 @@ struct interface {
+ 	bool dhcpv6_na;
+ 	uint32_t dhcpv6_hostid_len;
+ 	uint32_t dhcpv6_pd_min_len; // minimum delegated prefix length
++	bool dhcpv6_pd_honor_hint; // try to honor the client's IA_PD prefix hint
+ 	struct in6_addr *dhcpv6_relay_server_addrs6;
+ 	size_t dhcpv6_relay_server_addrs6_cnt;
+ 
